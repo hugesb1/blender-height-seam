@@ -7,12 +7,20 @@
 使用有 NumPy 的 Python 3 环境。脚本只加载 `core.py` 和数学样例，无需安装 Blender 插件。
 
 ```sh
-python -B tests/test_core.py -v
+python -B -m unittest discover -s tests -v
 ```
 
 覆盖旋转、顶点顺序、边标记筛选、非整数采样位置、冲突保护与错误输入。合成样例刻意把岛外第二圈写成第一圈的重复值。期望值为一对可匹配边，第一圈不变，第二圈改变 128 个像素。源数组应保持原样。
 
 ## Blender 端到端测试
+
+先检查新版三组模式。下面的脚本创建 `slope.obj` 和 `slope.exr`，通过 Blender 的 OBJ 导入器读回网格。自动测试共边端点的 UV 和向量属性、三个按钮的真实节点连接、两张相同的图集 EXR、保存重开和返回原场景。默认显示表面坡度，成功会输出 `SURFACE_OK`。加入 `--render` 可重建首页的三幅对照图。
+
+```sh
+blender -b --factory-startup --disable-autoexec -t 1 --python-exit-code 1 --python tests/blender_surface.py -- scratch-surface --render
+```
+
+再检查四组模式和 `coupon` 练习包。
 
 ```sh
 blender -b --factory-startup --disable-autoexec -t 1 --python-exit-code 1 --python tests/blender_smoke.py -- scratch-test --render
@@ -28,11 +36,13 @@ blender -b --factory-startup --disable-autoexec -t 1 --python-exit-code 1 --pyth
 
 ```sh
 blender -b --factory-startup --disable-autoexec -t 1 --command extension build --source-dir height_seam --output-dir build
-blender -b --factory-startup --disable-autoexec -t 1 --command extension validate build/height_seam-1.0.0.zip
+blender -b --factory-startup --disable-autoexec -t 1 --command extension validate build/height_seam-1.1.0.zip
 ```
 
 若已在隔离的用户扩展库 `user_default` 中安装 ZIP，可把测试命令最后一段替换为 `-- scratch-installed --installed --render`，以验证安装版。若尚未安装，请按[首页说明](../README.md)安装。
 
 ## 如何核对曲面实验
+
+[新版三组测量](../docs/surface.csv)按模式、方向和放大倍数分类，查看第 3 组的 `edge_extrap_deg`，并与同一行的两侧外推参考值对比。有限间距的 `edge_pair_deg` 单独比较。横向和纵向的样本数不同。
 
 [报告](../docs/REPORT.md)给出拍摄和取样条件。[数据表](../docs/padding.csv)的每一行对应一种补边与一种法线采样间距。只在相同间距下比较。以 5 px 组为例，角度降幅可用 `1 − Second.edge_angle_deg / Orig.edge_angle_deg` 求出。原始曲面和商用材质未公开，独立合成样例仅验证流程和补边行为。

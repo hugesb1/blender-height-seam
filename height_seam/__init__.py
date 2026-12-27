@@ -10,6 +10,8 @@ from mathutils import Vector
 import numpy as np
 
 from .core import solve
+from .surface import join
+from . import shading
 
 MODES = ("ORIGINAL", "SECOND", "BOTH", "FIRST")
 LABELS = (("Original", "原补边"), ("Second ring only", "只换第二圈"),
@@ -128,6 +130,8 @@ class HSL_Settings(bpy.types.PropertyGroup):
     second: PointerProperty(type=bpy.types.Image)
     both: PointerProperty(type=bpy.types.Image)
     first: PointerProperty(type=bpy.types.Image)
+    joined: PointerProperty(type=bpy.types.Image)
+    view: StringProperty()
     summary: StringProperty()
 
 
@@ -138,7 +142,8 @@ def _tex(scene):
     return mat.node_tree.nodes.get(NODE)
 
 
-def create_preview(context, ob, height, marked_only=False, exact=True, distance=0.01):
+def create_preview(context, ob, height, marked_only=False, exact=True, distance=0.01,
+                   use_surface=False):
     """Work on a detached base mesh. Reject ambiguous source assignments."""
     if not ob or ob.type != 'MESH' or ob.mode != 'OBJECT':
         raise ValueError(tr("Select one mesh in Object Mode", "请在物体模式下选中网格"))
@@ -149,6 +154,16 @@ def create_preview(context, ob, height, marked_only=False, exact=True, distance=
     if height.size > MAX_PIXELS:
         raise ValueError("Image exceeds the preview limit")
     faces, corners, marked = geometry(ob.data, marked_only)
+    sheet = None
+    if use_surface:
+        linear = np.array(ob.matrix_world.to_3x3())
+        if not np.allclose(linear.T @ linear,np.eye(3),atol=1.e-5) or np.linalg.det(linear)<=0:
+            raise ValueError(tr("Apply scale on a separate mesh copy first",
+                                "请先在独立网格副本上应用缩放，避免负缩放"))
+        if not exact:
+            raise ValueError(tr("Surface mode requires exact pairing", "表面坡度模式只接受精确匹配"))
+        sheet = join(height, faces, corners, marked)
+        marked = sheet.edges
     patch = solve(height, faces, corners, marked=marked, exact=exact)
     if not patch.index.size:
         raise ValueError(tr("No safe matching samples. Check split UVs, pixel alignment and gaps",
@@ -157,15 +172,20 @@ def create_preview(context, ob, height, marked_only=False, exact=True, distance=
     scene = mesh = copy = mat = None
     original = context.scene
     try:
-        for mode in MODES:
-            images[mode] = _pack('HSL '+mode, patch.apply(height,mode))
+        if use_surface:
+            images["SECOND"] = _pack("HSL SECOND",patch.apply(height,"SECOND"))
+            images["JOINED"] = _pack("HSL CONTINUOUS",sheet.image)
+        else:
+            for mode in MODES:
+                images[mode] = _pack('HSL '+mode, patch.apply(height,mode))
         scene = bpy.data.scenes.new("Height Seam Lab")
         mesh = ob.data.copy()
         mesh.materials.clear()
         copy = bpy.data.objects.new("HSL | "+ob.name, mesh)
         scene.collection.objects.link(copy)
         copy.matrix_world = ob.matrix_world.copy()
-        mat = _material(images["ORIGINAL"], mesh.uv_layers.active.name, distance)
+        mat = _material(images["SECOND" if use_surface else "ORIGINAL"],
+                        mesh.uv_layers.active.name, distance)
         mesh.materials.append(mat)
         _studio(scene, copy)
         state = scene.height_seam_lab
@@ -173,10 +193,18 @@ def create_preview(context, ob, height, marked_only=False, exact=True, distance=
         state.preview_material = mat
         for name, im in images.items():
             setattr(state, name.lower(), im)
+        if use_surface:
+            shading.setup(mat,mesh,faces,sheet,images["JOINED"],NODE)
+            if not shading.switch(state,_tex(scene),"SURFACE"):
+                raise ValueError("Unable to connect the surface shader")
         info = patch.stats
         mode_id = "Exact" if exact else "Approx."
         state.summary = (f"{mode_id}   {info['eligible']}/{info['pairs']}   "
                          f"R1 {info['changed_first']}   R2 {info['changed_second']}")
+        if use_surface:
+            info.update(joined_edges=len(sheet.edges), copied_centers=sheet.pixels,
+                        max_snap_texels=sheet.max_snap)
+            state.summary = f"UV · {len(sheet.edges)} edges   {sheet.pixels} texels"
         scene['hsl_info'] = dict(info)
         if context.window is not None:
             context.window.scene = scene
@@ -200,6 +228,9 @@ def create_preview(context, ob, height, marked_only=False, exact=True, distance=
         if mesh:
             bpy.data.meshes.remove(mesh)
         if mat:
+            group = mat.node_tree.nodes.get(shading.GROUP)
+            if group and group.node_tree:
+                bpy.data.node_groups.remove(group.node_tree,do_unlink=True)
             bpy.data.materials.remove(mat)
         for im in images.values():
             bpy.data.images.remove(im)
@@ -212,6 +243,7 @@ class HSL_OT_Build(bpy.types.Operator, ImportHelper):
     bl_description = "Choose a scalar height file, then build a separate neutral preview scene"
     filter_glob: StringProperty(default="*.exr;*.png;*.tif;*.tiff", options={'HIDDEN'})
     marked_only: BoolProperty(name="Marked seams only / 仅标记的缝", default=False)
+    use_surface: BoolProperty(default=False, options={'HIDDEN','SKIP_SAVE'})
     approximate: BoolProperty(name="Approximate UV mapping / 近似匹配", default=False,
         description="Experimental. Accept oblique edges using local UV similarity and bilinear donors")
     distance: bpy.props.FloatProperty(name="Bump distance / 凹凸距离", default=.01,
@@ -228,7 +260,7 @@ class HSL_OT_Build(bpy.types.Operator, ImportHelper):
             finally:
                 bpy.data.images.remove(source)
             result = create_preview(context, context.active_object, height, self.marked_only,
-                                    not self.approximate, self.distance)
+                                    not self.approximate, self.distance, self.use_surface)
             self.report({'INFO'},result.height_seam_lab.summary)
         except Exception as exc:
             self.report({'ERROR'},str(exc))
@@ -244,6 +276,11 @@ class HSL_OT_Show(bpy.types.Operator):
     def execute(self, context):
         state = context.scene.height_seam_lab
         tex = _tex(context.scene)
+        if state.view:
+            if tex and shading.switch(state,tex,self.mode):
+                return {'FINISHED'}
+            self.report({'ERROR'},tr("Missing surface nodes or images","预览节点或图像缺失"))
+            return {'CANCELLED'}
         if self.mode not in MODES or not tex:
             return {'CANCELLED'}
         im = getattr(state, self.mode.lower())
@@ -288,7 +325,8 @@ class HSL_OT_Export(bpy.types.Operator, ExportHelper):
     def execute(self,context):
         tex = _tex(context.scene)
         try:
-            if tex is None or not any(tex.image == getattr(context.scene.height_seam_lab, k.lower()) for k in MODES):
+            valid = ("SECOND","JOINED") if context.scene.height_seam_lab.view else MODES
+            if tex is None or not any(tex.image == getattr(context.scene.height_seam_lab, k.lower()) for k in valid):
                 raise ValueError("Choose an image from Height Seam Lab")
             export_exr(tex.image, bpy.path.abspath(self.filepath))
         except FileExistsError:
@@ -310,7 +348,21 @@ class HSL_PT_Main(bpy.types.Panel):
         lay = self.layout
         state = context.scene.height_seam_lab
         tex = _tex(context.scene)
-        if tex:
+        if tex and state.view:
+            lay.label(text=tr("Joined UV · surface slope","同点同坡度 · 三组对照"))
+            for i, mode in enumerate(shading.MODES):
+                lay.operator("height_seam.show", text=f"{i+1}   "+tr(*shading.LABELS[i]),
+                             depress=(mode==state.view)).mode = mode
+            distance = state.preview_material.node_tree.nodes.get(shading.DISTANCE)
+            if distance:
+                lay.prop(distance.outputs[0],"default_value",text=tr("Distance","凹凸距离"))
+            lay.label(text=state.summary)
+            lay.label(text=tr("Z → Rendered to inspect","按 Z 选择渲染预览"))
+            lay.label(text=tr("Save a .blend copy for the shader","另存 .blend 副本以保留节点"),icon='INFO')
+            if state.view != "SECOND":
+                lay.label(text=tr("EXR requires the joined UV","此 EXR 需配合新 UV 使用"))
+            lay.operator("height_seam.export",text=tr("Export height only","仅导出高度 EXR"),icon='EXPORT')
+        elif tex:
             lay.label(text=tr("Cubic · shared Bump","三次插值 · 共用凹凸节点"))
             for index, name in enumerate(MODES):
                 im = getattr(state,name.lower())
@@ -327,7 +379,10 @@ class HSL_PT_Main(bpy.types.Panel):
             lay.label(text=tr("Active mesh · active UV · 0–1","活动网格 · 活动 UV · 单个 0–1 区域"))
             lay.label(text=tr("Scalar height · red channel","标量高度 · 读取红通道"))
             lay.label(text=tr("For 1K–2K textures","建议 1K 或 2K 高度图"))
-            lay.operator("height_seam.build",text=tr("Load height & compare","载入高度并对照"),icon='IMAGE_DATA')
+            lay.operator("height_seam.build",text=tr("Shared surface · 3 views","同点同坡度 · 三组对照"),
+                         icon='NODETREE').use_surface=True
+            lay.operator("height_seam.build",text=tr("Padding · 4 views","跨岛补边 · 四组对照"),
+                         icon='IMAGE_DATA').use_surface=False
         if state.source_scene:
             lay.operator("height_seam.back",text=tr("Return to source","返回原场景"),icon='BACK')
 
