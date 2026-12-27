@@ -63,11 +63,11 @@ def _charts(faces, uv):
     return np.array([find(i) for i in range(len(faces))], dtype=np.int32), borders
 
 
-def _raster(uv, chart, h, w):
-    """Exact center coverage. Treat boundary samples conservatively as occupied."""
+def _raster(uv, chart, h, w, *, face_ids=False):
+    """Covered centers own either a chart or a triangle. Keep edges occupied."""
     owner = np.full((h, w), -1, np.int32)
     inside = np.zeros((h, w), bool)
-    for tri, number in zip(uv, chart):
+    for fi, (tri, number) in enumerate(zip(uv, chart)):
         a, b, c = tri
         bx, by = b-a
         cx, cy = c-a
@@ -89,9 +89,10 @@ def _raster(uv, chart, h, w):
             solid = margin > 1.e-8
             v = owner[y0:end, x:x1]
             used = inside[y0:end, x:x1]
-            if np.any(cover & (v != -1) & (v != number)) or np.any(used & solid):
+            previous = chart[v] if face_ids else v
+            if np.any(cover & (v != -1) & (previous != number)) or np.any(used & solid):
                 raise ValueError("Overlapping UVs detected at pixel centers. Use non-overlapping islands")
-            v[cover] = number
+            v[cover] = fi if face_ids else number
             used |= solid
     return owner
 

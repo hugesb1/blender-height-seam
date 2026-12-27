@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Height Seam Lab. Preview and export scalar height gutters without touching the source."""
+"""Height Seam Lab. Preview height seams, export or repair tangent normals."""
 from pathlib import Path
 import math
 
@@ -11,7 +11,7 @@ import numpy as np
 
 from .core import solve
 from .surface import join
-from . import shading
+from . import shading, blender_normal
 
 MODES = ("ORIGINAL", "SECOND", "BOTH", "FIRST")
 LABELS = (("Original", "原补边"), ("Second ring only", "只换第二圈"),
@@ -131,6 +131,9 @@ class HSL_Settings(bpy.types.PropertyGroup):
     both: PointerProperty(type=bpy.types.Image)
     first: PointerProperty(type=bpy.types.Image)
     joined: PointerProperty(type=bpy.types.Image)
+    normal_source: PointerProperty(type=bpy.types.Image)
+    normal_map: PointerProperty(type=bpy.types.Image)
+    normal_uv: StringProperty()
     view: StringProperty()
     summary: StringProperty()
 
@@ -276,6 +279,12 @@ class HSL_OT_Show(bpy.types.Operator):
     def execute(self, context):
         state = context.scene.height_seam_lab
         tex = _tex(context.scene)
+        if self.mode in ('INPUT','NORMAL'):
+            image = state.normal_source if self.mode=='INPUT' else state.normal_map
+            if image and state.preview_material and state.normal_uv:
+                blender_normal.show(state,image,state.normal_uv,self.mode)
+                return {'FINISHED'}
+            return {'CANCELLED'}
         if state.view:
             if tex and shading.switch(state,tex,self.mode):
                 return {'FINISHED'}
@@ -338,6 +347,110 @@ class HSL_OT_Export(bpy.types.Operator, ExportHelper):
         return {'FINISHED'}
 
 
+def _normal_summary(stats):
+    return (f"{stats['width']}×{stats['height']} · {stats['changed']} px · "
+            f"Linear {stats['linear_before']:.4f}° → {stats['linear_after']:.4f}° · "
+            f"Cubic {stats['cubic_before']:.4f}° → {stats['cubic_after']:.4f}°")
+
+
+class HSL_OT_BakeNormal(bpy.types.Operator, ExportHelper):
+    bl_idname = "height_seam.bake_normal"
+    bl_label = "Bake GL normal / 导出 GL 法线"
+    bl_description = "Sample view 3 at the output resolution on the original UV. Write a new RGB16 PNG"
+    filename_ext = ".png"
+    filter_glob: StringProperty(default="*.png",options={'HIDDEN'})
+    scale: bpy.props.EnumProperty(name="Output / 输出",
+        items=[('1','1×','Same resolution as height'),('2','2×','Twice each axis'),
+               ('4','4×','Four times each axis. Maximum 4096')],default='1')
+    preview: BoolProperty(name="Pack and show / 打包并预览",default=True,
+        description="Load the new PNG in the preview scene. Off saves memory on large maps")
+
+    def execute(self, context):
+        path = Path(bpy.path.abspath(self.filepath))
+        try:
+            if path.exists():
+                raise FileExistsError()
+            if path.suffix.lower()!='.png':
+                raise ValueError("Choose .png")
+            name,stats = blender_normal.bake_surface(context.scene,int(self.scale),path,_pixels)
+        except FileExistsError:
+            self.report({'ERROR'},tr("File exists. Choose a new name","文件已存在，请换一个新名字"))
+            return {'CANCELLED'}
+        except Exception as e:
+            self.report({'ERROR'},str(e))
+            return {'CANCELLED'}
+        if self.preview:
+            try:
+                blender_normal.attach(context.scene,path,name)
+                context.scene['hsl_normal'] = stats
+            except Exception as e:
+                self.report({'WARNING'},f"PNG saved · {path.name}. Preview failed · {e}")
+                return {'FINISHED'}
+        self.report({'INFO'},_normal_summary(stats))
+        return {'FINISHED'}
+
+
+class HSL_OT_RepairNormal(bpy.types.Operator, ImportHelper):
+    bl_idname = "height_seam.repair_normal"
+    bl_label = "Repair normal / 仅修法线补边"
+    bl_description = "Preserve all covered centers and write a new _HSL_GL16.png beside the source"
+    filter_glob: StringProperty(default="*.png",options={'HIDDEN'})
+    marked_only: BoolProperty(name="Marked seams only / 仅标记的缝",default=False)
+    directx: BoolProperty(name="DirectX input (-Y) / 输入为 DirectX",default=False,
+        description="Flip green once on import. Output is always OpenGL +Y")
+    preview: BoolProperty(name="Compare GL pair / 预览两张 GL",default=True,
+        description="Compare two GL files on a copy. Disabled for DirectX and images over 2K")
+
+    def draw(self,context):
+        self.layout.prop(self,'marked_only')
+        self.layout.prop(self,'directx')
+        row = self.layout.row()
+        row.enabled = not self.directx
+        row.prop(self,'preview')
+        self.layout.label(text=tr("New sibling · …_HSL_GL16.png","原图同目录新建 …_HSL_GL16.png"))
+        self.layout.label(text=tr("No preview for DX or >2K","DX 或大于 2K 仅导出"))
+
+    def execute(self, context):
+        ob = context.active_object
+        source = Path(bpy.path.abspath(self.filepath))
+        try:
+            path = blender_normal.result_path(source)
+            name,stats = blender_normal.repair_file(ob,source,path,self.marked_only,self.directx)
+        except Exception as e:
+            self.report({'ERROR'},str(e))
+            return {'CANCELLED'}
+        if self.preview and not self.directx and max(stats['width'],stats['height'])<=2048:
+            try:
+                blender_normal.compare(context,ob,source,path,name,_studio,stats)
+            except Exception as e:
+                self.report({'WARNING'},f"PNG saved · {path.name}. Preview failed · {e}")
+                return {'FINISHED'}
+        self.report({'INFO'},path.name+" · "+_normal_summary(stats))
+        return {'FINISHED'}
+
+
+def _normal_panel(lay,scene):
+    state = scene.height_seam_lab
+    if state.normal_source:
+        lay.operator("height_seam.show",text=tr("1   Input GL","1   原法线图"),
+                     depress=state.view=='INPUT').mode='INPUT'
+        label = tr("2   Repaired GL","2   修边法线图")
+    else:
+        label = tr("4   Baked GL · original UV","4   导出法线 · 原 UV")
+    lay.operator("height_seam.show",text=label,depress=state.view=='NORMAL').mode='NORMAL'
+    info = scene.get('hsl_normal')
+    if info:
+        box = lay.box()
+        box.label(text=tr("Edge estimates · degrees","边界夹角估算 · 度"))
+        for mode in ('linear','cubic'):
+            box.label(text=f"{mode.title()}  {info[mode+'_before']:.4f} → {info[mode+'_after']:.4f}")
+        box.label(text=f"{info['width']}×{info['height']}  ·  {info['changed']} px")
+        if info.get('distance') is not None:
+            node = state.preview_material.node_tree.nodes.get(shading.DISTANCE)
+            if node and abs(node.outputs[0].default_value-info['distance'])>1.e-7:
+                box.label(text=tr("Distance changed. Re-bake","距离已改，请重新导出"),icon='ERROR')
+
+
 class HSL_PT_Main(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -348,20 +461,32 @@ class HSL_PT_Main(bpy.types.Panel):
         lay = self.layout
         state = context.scene.height_seam_lab
         tex = _tex(context.scene)
-        if tex and state.view:
+        if state.normal_source and state.normal_map:
+            lay.label(text=tr("Tangent normal · original UV","切线空间法线 · 原 UV"))
+            _normal_panel(lay,context.scene)
+            lay.label(text=tr("Z → Rendered to inspect","按 Z 选择渲染预览"))
+        elif tex and state.view:
             lay.label(text=tr("Joined UV · surface slope","同点同坡度 · 三组对照"))
             for i, mode in enumerate(shading.MODES):
                 lay.operator("height_seam.show", text=f"{i+1}   "+tr(*shading.LABELS[i]),
                              depress=(mode==state.view)).mode = mode
+            if state.normal_map:
+                _normal_panel(lay,context.scene)
             distance = state.preview_material.node_tree.nodes.get(shading.DISTANCE)
             if distance:
                 lay.prop(distance.outputs[0],"default_value",text=tr("Distance","凹凸距离"))
             lay.label(text=state.summary)
             lay.label(text=tr("Z → Rendered to inspect","按 Z 选择渲染预览"))
             lay.label(text=tr("Save a .blend copy for the shader","另存 .blend 副本以保留节点"),icon='INFO')
-            if state.view != "SECOND":
-                lay.label(text=tr("EXR requires the joined UV","此 EXR 需配合新 UV 使用"))
-            lay.operator("height_seam.export",text=tr("Export height only","仅导出高度 EXR"),icon='EXPORT')
+            if state.view=='SURFACE':
+                lay.operator("height_seam.bake_normal",text=tr("Bake normal · GL16 PNG","生成法线 · GL16 PNG"),icon='EXPORT')
+                lay.label(text=tr("Original UV · up to 4096","使用原 UV · 最长边 4096"))
+            else:
+                lay.label(text=tr("Select 3 to bake a normal","切到第 3 组即可生成法线"))
+            if state.view!='NORMAL':
+                if state.view != "SECOND":
+                    lay.label(text=tr("EXR requires the joined UV","此 EXR 需配合新 UV 使用"))
+                lay.operator("height_seam.export",text=tr("Export height only","仅导出高度 EXR"),icon='EXPORT')
         elif tex:
             lay.label(text=tr("Cubic · shared Bump","三次插值 · 共用凹凸节点"))
             for index, name in enumerate(MODES):
@@ -383,11 +508,16 @@ class HSL_PT_Main(bpy.types.Panel):
                          icon='NODETREE').use_surface=True
             lay.operator("height_seam.build",text=tr("Padding · 4 views","跨岛补边 · 四组对照"),
                          icon='IMAGE_DATA').use_surface=False
+            lay.separator()
+            lay.label(text=tr("Existing tangent normal · PNG","已有切线空间法线 · PNG"))
+            lay.operator("height_seam.repair_normal",text=tr("Repair normal padding","仅修法线补边"),icon='NORMALS_FACE')
+            lay.label(text=tr("Writes a new file beside input","在原图旁生成新 PNG"))
         if state.source_scene:
             lay.operator("height_seam.back",text=tr("Return to source","返回原场景"),icon='BACK')
 
 
-CLASSES = (HSL_Settings,HSL_OT_Build,HSL_OT_Show,HSL_OT_Export,HSL_OT_Back,HSL_PT_Main)
+CLASSES = (HSL_Settings,HSL_OT_Build,HSL_OT_Show,HSL_OT_Export,HSL_OT_BakeNormal,
+           HSL_OT_RepairNormal,HSL_OT_Back,HSL_PT_Main)
 
 
 def register():

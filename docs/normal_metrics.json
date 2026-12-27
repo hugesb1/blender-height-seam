@@ -1,0 +1,41 @@
+{
+  "bake": {
+    "hard": 0,
+    "unpaired": 10,
+    "unselected": 0,
+    "conflicts": 0,
+    "edges": 1,
+    "rejected": 0,
+    "linear_before": 5.003664759208164,
+    "linear_after": 0.0034777384142539378,
+    "linear_p95": 0.006895045983222925,
+    "cubic_before": 5.20803124860414,
+    "cubic_after": 0.0036030168471846884,
+    "cubic_p95": 0.007604849343419569,
+    "samples": 1024,
+    "changed": 1040,
+    "width": 512,
+    "height": 512,
+    "distance": 0.10999999940395355
+  },
+  "repair": {
+    "hard": 0,
+    "unpaired": 10,
+    "unselected": 0,
+    "conflicts": 0,
+    "edges": 1,
+    "rejected": 0,
+    "linear_before": 4.998256493953587,
+    "linear_after": 0.0017381296006176222,
+    "linear_p95": 0.003551538351885075,
+    "cubic_before": 5.199595034001624,
+    "cubic_after": 0.0018868444291327894,
+    "cubic_p95": 0.0036715434995740846,
+    "samples": 1024,
+    "changed": 1040,
+    "width": 512,
+    "height": 512
+  },
+  "interior_centers": 65536,
+  "interior_changed": 0
+}
